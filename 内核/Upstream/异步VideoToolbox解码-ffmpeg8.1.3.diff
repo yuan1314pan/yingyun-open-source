@@ -1,0 +1,953 @@
+--- a/libavcodec/decode.c
++++ b/libavcodec/decode.c
+@@ -2336,6 +2336,12 @@
+     AVCodecInternal *avci = avctx->internal;
+     DecodeContext     *dc = decode_ctx(avci);
+ 
++    if (avctx->hwaccel) {
++        const FFHWAccel *hw = (const FFHWAccel *)avctx->hwaccel;
++        if (hw->flush)
++            hw->flush(avctx);
++    }
++
+     av_packet_unref(avci->last_pkt_props);
+     av_packet_unref(avci->in_pkt);
+ 
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -765,6 +765,8 @@
+     av_refstruct_unref(&l->sps);
+     return ret;
+ }
++
++int64_t ff_yy_nonref_skipped;
+ 
+ static int hls_slice_header(SliceHeader *sh, const HEVCContext *s, GetBitContext *gb)
+ {
+@@ -3323,7 +3325,7 @@
+ 
+     if (new_sequence) {
+         ret = ff_hevc_output_frames(s, prev_layers_active_decode, prev_layers_active_output,
+-                                    0, 0, s->sh.no_output_of_prior_pics_flag);
++                                    0, 0, s->sh.no_output_of_prior_pics_flag, 1);
+         if (ret < 0)
+             return ret;
+     }
+@@ -3383,7 +3385,7 @@
+ 
+     ret = ff_hevc_output_frames(s, s->layers_active_decode, s->layers_active_output,
+                                 sps->temporal_layer[sps->max_sub_layers - 1].num_reorder_pics,
+-                                sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering, 0);
++                                sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering, 0, 0);
+     if (ret < 0)
+         goto fail;
+ 
+@@ -3564,6 +3566,9 @@
+          s->no_rasl_output_flag)) {
+         if (s->sh.first_slice_in_pic_flag)
+             s->skipping_frame = 1;
++        if (s->avctx->skip_frame >= AVDISCARD_NONREF &&
++            ff_hevc_nal_is_nonref(s->nal_unit_type))
++            ff_yy_nonref_skipped++;
+         return 0;
+     }
+     if (s->sh.first_slice_in_pic_flag)
+@@ -3859,7 +3864,7 @@
+     ret = ff_decode_get_packet(avctx, avpkt);
+     if (ret == AVERROR_EOF) {
+         ret = ff_hevc_output_frames(s, s->layers_active_decode,
+-                                    s->layers_active_output, 0, 0, 0);
++                                    s->layers_active_output, 0, 0, 0, 1);
+         if (ret < 0)
+             return ret;
+         goto do_output;
+--- a/libavcodec/hevc/hevcdec.h
++++ b/libavcodec/hevc/hevcdec.h
+@@ -683,7 +683,8 @@
+  */
+ int ff_hevc_output_frames(HEVCContext *s,
+                           unsigned layers_active_decode, unsigned layers_active_output,
+-                          unsigned max_output, unsigned max_dpb, int discard);
++                          unsigned max_output, unsigned max_dpb, int discard,
++                          int drain);
+ 
+ void ff_hevc_unref_frame(HEVCFrame *frame, int flags);
+ 
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -26,6 +26,7 @@
+ #include "libavutil/stereo3d.h"
+ 
+ #include "decode.h"
++#include "hwaccel_internal.h"
+ #include "hevc.h"
+ #include "hevcdec.h"
+ #include "progressframe.h"
+@@ -267,8 +268,19 @@
+ 
+ int ff_hevc_output_frames(HEVCContext *s,
+                           unsigned layers_active_decode, unsigned layers_active_output,
+-                          unsigned max_output, unsigned max_dpb, int discard)
+-{
++                          unsigned max_output, unsigned max_dpb, int discard,
++                          int drain)
++{
++    int async_delay = 0;
++    if (!drain && s->avctx->hwaccel) {
++        const FFHWAccel *hw = (const FFHWAccel *)s->avctx->hwaccel;
++        if (hw->retrieve_frame) {
++            // Allow one extra submission for UHD sources above 4K.
++            // The existing DPB limit still takes priority over output delay.
++            int64_t pixels = (int64_t)s->avctx->width * s->avctx->height;
++            async_delay = pixels > 3840LL * 2160 ? 2 : 1;
++        }
++    }
+     while (1) {
+         int nb_dpb[HEVC_VPS_MAX_LAYERS] = { 0 };
+         int nb_output = 0;
+@@ -300,7 +312,7 @@
+             }
+         }
+ 
+-        if (nb_output > max_output ||
++        if ((int)nb_output > (int)max_output + async_delay ||
+             (nb_output &&
+              (nb_dpb[0] > max_dpb || nb_dpb[1] > max_dpb))) {
+             HEVCFrame *frame = &s->layers[min_layer].DPB[min_idx];
+@@ -311,7 +323,28 @@
+                 if (frame->flags & HEVC_FRAME_FLAG_CORRUPT)
+                     f->flags |= AV_FRAME_FLAG_CORRUPT;
+                 f->pkt_dts = s->pkt_dts;
++                if (s->avctx->hwaccel) {
++                    const FFHWAccel *hw = (const FFHWAccel *)s->avctx->hwaccel;
++                    if (hw->retrieve_frame) {
++                        ret = hw->retrieve_frame(s->avctx, f);
++                        if (ret == AVERROR(EAGAIN)) {
++                            // VT produced no picture for this DPB entry. Drop just
++                            // this frame and keep the hardware decoder running.
++                            ff_hevc_unref_frame(frame, HEVC_FRAME_FLAG_OUTPUT);
++                            av_log(s->avctx, AV_LOG_DEBUG,
++                                   "YY VT empty frame dropped, hardware kept\n");
++                            ret = 0;
++                            continue;
++                        }
++                        if (ret < 0)
++                            return ret;
++                    }
++                }
+                 ret = av_container_fifo_write(s->output_fifo, f, AV_CONTAINER_FIFO_FLAG_REF);
++            } else if (s->avctx->hwaccel) {
++                const FFHWAccel *hw = (const FFHWAccel *)s->avctx->hwaccel;
++                if (hw->discard_frame)
++                    hw->discard_frame(s->avctx, f);
+             }
+             ff_hevc_unref_frame(frame, HEVC_FRAME_FLAG_OUTPUT);
+             if (ret < 0)
+--- a/libavcodec/hwaccel_internal.h
++++ b/libavcodec/hwaccel_internal.h
+@@ -99,6 +99,17 @@
+     int (*end_frame)(AVCodecContext *avctx);
+ 
+     /**
++     * Callback at DPB/output stage for async hwaccels. Optional.
++     * Attaches decoded pixels to a frame that was submitted earlier.
++     */
++    int (*retrieve_frame)(AVCodecContext *avctx, AVFrame *frame);
++
++    /**
++     * Release a submitted frame that will not be output (discard path).
++     */
++    void (*discard_frame)(AVCodecContext *avctx, AVFrame *frame);
++
++    /**
+      * Size of per-frame hardware accelerator private data.
+      *
+      * Private data is allocated with av_mallocz() before
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -1004,6 +1004,32 @@
+ 
+         avcodec_flush_buffers(p->avctx);
+     }
++
++    /* YingYun: 线程安全硬解的 hwaccel 状态被暂存在 fctx->stash_*，
++     * 工作线程上下文里 hwaccel 已清空，通用 flush 钩子无法触达。
++     * 这里把暂存状态临时挂到 threads[0]，直接调用一次硬解 flush，
++     * 随后恢复原状，不改变既有所有权。 */
++    if (fctx->stash_hwaccel) {
++        PerThreadContext *p = &fctx->threads[0];
++        AVCodecContext *flush_ctx = p->avctx;
++        const FFHWAccel *hw = ffhwaccel(fctx->stash_hwaccel);
++
++        if (hw->flush) {
++            const AVHWAccel *saved_hwaccel = flush_ctx->hwaccel;
++            void *saved_context = flush_ctx->hwaccel_context;
++            void *saved_priv    = flush_ctx->internal->hwaccel_priv_data;
++
++            flush_ctx->hwaccel = fctx->stash_hwaccel;
++            flush_ctx->hwaccel_context = fctx->stash_hwaccel_context;
++            flush_ctx->internal->hwaccel_priv_data = fctx->stash_hwaccel_priv;
++
++            hw->flush(flush_ctx);
++
++            flush_ctx->hwaccel = saved_hwaccel;
++            flush_ctx->hwaccel_context = saved_context;
++            flush_ctx->internal->hwaccel_priv_data = saved_priv;
++        }
++    }
+ }
+ 
+ int ff_thread_can_start_frame(AVCodecContext *avctx)
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -23,10 +23,13 @@
+ #include "config.h"
+ #include "config_components.h"
+ #include "videotoolbox.h"
++#include <libavutil/mastering_display_metadata.h>
++#include <CoreVideo/CoreVideo.h>
+ #include "libavutil/hwcontext_videotoolbox.h"
+ #include "libavutil/mem.h"
+ #include "vt_internal.h"
+ #include "libavutil/avutil.h"
++#include "libavutil/time.h"
+ #include "libavutil/hwcontext.h"
+ #include "libavutil/pixdesc.h"
+ #include "bytestream.h"
+@@ -38,6 +41,70 @@
+ #include "mpegvideo.h"
+ #include "proresdec.h"
+ #include <Availability.h>
++#include <stdlib.h>
++
++extern int64_t ff_yy_nonref_skipped;
++
++#include <stdatomic.h>
++static _Atomic int64_t yy_vt_pending_now;
++static _Atomic int64_t yy_vt_pending_peak;
++static _Atomic int64_t yy_vt_pb_bytes;
++static _Atomic int64_t yy_vt_pb_peak;
++static _Atomic int64_t yy_avframe_now;
++static _Atomic int64_t yy_avframe_peak;
++static _Atomic int64_t yy_avframe_bytes;
++static _Atomic int64_t yy_discard_miss;
++
++static void yy_pending_add(void)
++{
++    int64_t n = atomic_fetch_add(&yy_vt_pending_now, 1) + 1;
++    int64_t peak = atomic_load(&yy_vt_pending_peak);
++    while (n > peak && !atomic_compare_exchange_weak(&yy_vt_pending_peak, &peak, n)) {}
++}
++
++static void yy_pending_remove(void)
++{
++    atomic_fetch_sub(&yy_vt_pending_now, 1);
++}
++
++static void yy_pb_add(size_t bytes)
++{
++    int64_t v = atomic_fetch_add(&yy_vt_pb_bytes, (int64_t)bytes) + (int64_t)bytes;
++    int64_t peak = atomic_load(&yy_vt_pb_peak);
++    while (v > peak && !atomic_compare_exchange_weak(&yy_vt_pb_peak, &peak, v)) {}
++}
++
++static void yy_pb_remove(size_t bytes)
++{
++    if (bytes)
++        atomic_fetch_sub(&yy_vt_pb_bytes, (int64_t)bytes);
++}
++
++static void yy_avframe_add(size_t bytes)
++{
++    int64_t n = atomic_fetch_add(&yy_avframe_now, 1) + 1;
++    int64_t peak = atomic_load(&yy_avframe_peak);
++    while (n > peak && !atomic_compare_exchange_weak(&yy_avframe_peak, &peak, n)) {}
++    atomic_fetch_add(&yy_avframe_bytes, (int64_t)bytes);
++}
++
++static void yy_avframe_remove(size_t bytes)
++{
++    atomic_fetch_sub(&yy_avframe_now, 1);
++    if (bytes)
++        atomic_fetch_sub(&yy_avframe_bytes, (int64_t)bytes);
++}
++
++/* YingYun: async VT decode for HEVC. Set YY_VT_SYNC=1 to force the old sync path. */
++static int vt_async_enabled(AVCodecContext *avctx)
++{
++    static int mode = -1;
++    if (mode < 0) {
++        const char *env = getenv("YY_VT_SYNC");
++        mode = (env && env[0] == '1') ? 0 : 1;
++    }
++    return mode && avctx->codec_id == AV_CODEC_ID_HEVC;
++}
+ #include <AvailabilityMacros.h>
+ #include <TargetConditionals.h>
+ 
+@@ -64,12 +131,68 @@
+ 
+ typedef struct VTHWFrame {
+     CVPixelBufferRef pixbuf;
++    size_t           bytes;
+     AVBufferRef *hw_frames_ctx;
+ } VTHWFrame;
+ 
++
++static void yy_store_be16(uint8_t *p, unsigned v) { p[0] = v >> 8; p[1] = v; }
++static void yy_store_be32(uint8_t *p, uint32_t v)
++{ p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
++static unsigned yy_ratio_u(unsigned num, unsigned den, double scale, unsigned limit)
++{
++    double r = den ? (double)num / den * scale : 0;
++    return isfinite(r) ? (unsigned)llround(fmin(limit, fmax(0, r))) : 0;
++}
++
++/* VT 输出缩放不会携带静态 HDR 元数据，这里从 AVFrame 侧数据补挂。 */
++static void yy_attach_hdr(CVPixelBufferRef pixbuf, const AVFrame *frame)
++{
++    AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
++    if (sd && sd->size >= sizeof(AVMasteringDisplayMetadata)) {
++        AVMasteringDisplayMetadata *m = (void *)sd->data;
++        if (m->has_primaries && m->has_luminance) {
++            uint8_t b[24] = {0};
++            const int gbr[3] = {1, 2, 0};
++            for (int c = 0; c < 3; c++)
++                for (int xy = 0; xy < 2; xy++)
++                    yy_store_be16(b + c * 4 + xy * 2,
++                        yy_ratio_u(m->display_primaries[gbr[c]][xy].num,
++                                   m->display_primaries[gbr[c]][xy].den, 50000, 65535));
++            yy_store_be16(b + 12, yy_ratio_u(m->white_point[0].num, m->white_point[0].den, 50000, 65535));
++            yy_store_be16(b + 14, yy_ratio_u(m->white_point[1].num, m->white_point[1].den, 50000, 65535));
++            yy_store_be32(b + 16, yy_ratio_u(m->max_luminance.num, m->max_luminance.den, 10000, UINT32_MAX));
++            yy_store_be32(b + 20, yy_ratio_u(m->min_luminance.num, m->min_luminance.den, 10000, UINT32_MAX));
++            CFDataRef d = CFDataCreate(kCFAllocatorDefault, b, sizeof(b));
++            if (d) {
++                CVBufferSetAttachment(pixbuf, kCVImageBufferMasteringDisplayColorVolumeKey, d,
++                                      kCVAttachmentMode_ShouldPropagate);
++                CFRelease(d);
++            }
++        }
++    }
++    sd = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
++    if (sd && sd->size >= sizeof(AVContentLightMetadata)) {
++        AVContentLightMetadata *l = (void *)sd->data;
++        uint8_t b[4];
++        yy_store_be16(b, FFMIN(l->MaxCLL, 65535));
++        yy_store_be16(b + 2, FFMIN(l->MaxFALL, 65535));
++        CFDataRef d = CFDataCreate(kCFAllocatorDefault, b, sizeof(b));
++        if (d) {
++            CVBufferSetAttachment(pixbuf, kCVImageBufferContentLightLevelInfoKey, d,
++                                  kCVAttachmentMode_ShouldPropagate);
++            CFRelease(d);
++        }
++    }
++}
++
+ static void videotoolbox_buffer_release(void *opaque, uint8_t *data)
+ {
+     VTHWFrame *ref = (VTHWFrame *)data;
++    if (ref->bytes) {
++        yy_avframe_remove(ref->bytes);
++        ref->bytes = 0;
++    }
+     av_buffer_unref(&ref->hw_frames_ctx);
+     CVPixelBufferRelease(ref->pixbuf);
+ 
+@@ -122,9 +245,16 @@
+     VTHWFrame *ref = (VTHWFrame *)frame->buf[0]->data;
+ 
+     if (!ref->pixbuf) {
+-        av_log(avctx, AV_LOG_ERROR, "No frame decoded?\n");
++        static int yy_empty_output;
++        yy_empty_output++;
++        if (yy_empty_output == 1 || yy_empty_output % 100 == 0)
++            av_log(avctx, AV_LOG_WARNING,
++                   "YY VT empty output frame skipped=%d, hardware kept\n",
++                   yy_empty_output);
+         av_frame_unref(frame);
+-        return AVERROR_EXTERNAL;
++        // EAGAIN means "no frame yet", not a decoder failure. mpv will feed
++        // more packets and keep the same VideoToolbox decoder alive.
++        return AVERROR(EAGAIN);
+     }
+ 
+     frame->crop_right = 0;
+@@ -502,11 +632,126 @@
+     return avctx->hwaccel_context;
+ }
+ 
++static void videotoolbox_cancel_pending(VTContext *vtctx);
++
++static void videotoolbox_report_stats(AVCodecContext *avctx, VTContext *vtctx)
++{
++    int64_t now = av_gettime_relative();
++    int submits, waits, completions, pending;
++    int64_t submit_ns, wait_ns, wait_max;
++    if (!vtctx->stat_last_report) {
++        vtctx->stat_last_report = now;
++        return;
++    }
++    if (now - vtctx->stat_last_report < 5000000)
++        return;
++    pthread_mutex_lock(&vtctx->async_lock);
++    submits = vtctx->stat_submits;
++    waits = vtctx->stat_waits;
++    completions = vtctx->stat_completions;
++    submit_ns = vtctx->stat_submit_ns;
++    wait_ns = vtctx->stat_wait_ns;
++    wait_max = vtctx->stat_wait_max_ns;
++    pending = 0;
++    for (VTPendingFrame *p = vtctx->pending; p; p = p->next)
++        pending++;
++    vtctx->stat_submits = vtctx->stat_waits = vtctx->stat_completions = 0;
++    vtctx->stat_submit_ns = vtctx->stat_wait_ns = vtctx->stat_wait_max_ns = 0;
++    vtctx->stat_last_report = now;
++    pthread_mutex_unlock(&vtctx->async_lock);
++    av_log(avctx, AV_LOG_WARNING,
++           "YY VT 5s submits=%d completions=%d waits=%d skipped=%lld submit_avg=%.2fms wait_avg=%.2fms wait_max=%.2fms pending=%d peak=%lld pb=%lldMB pb_peak=%lldMB frames=%lld frames_peak=%lld framesMB=%lld discard_miss=%lld\n",
++           submits, completions, waits, (long long)ff_yy_nonref_skipped,
++           submits ? submit_ns / 1000.0 / submits : 0.0,
++           waits ? wait_ns / 1000.0 / waits : 0.0,
++           wait_max / 1000.0, pending,
++           (long long)atomic_load(&yy_vt_pending_peak),
++           (long long)(atomic_load(&yy_vt_pb_bytes) / (1024 * 1024)),
++           (long long)(atomic_load(&yy_vt_pb_peak) / (1024 * 1024)),
++           (long long)atomic_load(&yy_avframe_now),
++           (long long)atomic_load(&yy_avframe_peak),
++           (long long)(atomic_load(&yy_avframe_bytes) / (1024 * 1024)),
++           (long long)atomic_load(&yy_discard_miss));
++}
++
++static void videotoolbox_flush_frame(AVCodecContext *avctx)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    int before = 0;
++    if (vtctx) {
++        pthread_mutex_lock(&vtctx->async_lock);
++        for (VTPendingFrame *p = vtctx->pending; p; p = p->next)
++            before++;
++        pthread_mutex_unlock(&vtctx->async_lock);
++    }
++    av_log(avctx, AV_LOG_WARNING, "YY VT flush pending=%d\n", before);
++    videotoolbox_cancel_pending(vtctx);
++}
++
++static void videotoolbox_cancel_pending(VTContext *vtctx)
++{
++    if (!vtctx || !vtctx->async_ready)
++        return;
++    pthread_mutex_lock(&vtctx->async_lock);
++    vtctx->async_generation++;
++    VTPendingFrame *p = vtctx->pending;
++    vtctx->pending = NULL;
++    while (p) {
++        VTPendingFrame *next = p->next;
++        p->cancelled = 1;
++        if (p->done) {
++            if (p->buffer)
++                CVPixelBufferRelease(p->buffer);
++            yy_pending_remove();
++            yy_pb_remove(p->buffer_bytes);
++            av_free(p);
++        }
++        p = next;
++    }
++    pthread_cond_broadcast(&vtctx->async_cond);
++    pthread_mutex_unlock(&vtctx->async_lock);
++}
++
++static void videotoolbox_trim_pending(VTContext *vtctx, int keep)
++{
++    if (!vtctx || !vtctx->async_ready)
++        return;
++    pthread_mutex_lock(&vtctx->async_lock);
++    VTPendingFrame *p = vtctx->pending;
++    int n = 0;
++    while (p && n < keep) { p = p->next; n++; }
++    if (!p) {
++        pthread_mutex_unlock(&vtctx->async_lock);
++        return;
++    }
++    VTPendingFrame *drop = p->next;
++    p->next = NULL;
++    int dropped = 0;
++    while (drop) {
++        VTPendingFrame *next = drop->next;
++        drop->cancelled = 1;
++        if (drop->done) {
++            if (drop->buffer)
++                CVPixelBufferRelease(drop->buffer);
++            yy_pending_remove();
++            yy_pb_remove(drop->buffer_bytes);
++            av_free(drop);
++        }
++        dropped++;
++        drop = next;
++    }
++    pthread_mutex_unlock(&vtctx->async_lock);
++    if (dropped)
++        av_log(NULL, AV_LOG_VERBOSE,
++               "YY VT trimmed %d stale pending frames\n", dropped);
++}
++
+ static void videotoolbox_stop(AVCodecContext *avctx)
+ {
+     AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
+     if (!videotoolbox)
+         return;
++    videotoolbox_cancel_pending(avctx->internal->hwaccel_priv_data);
+ 
+     if (videotoolbox->cm_fmt_desc) {
+         CFRelease(videotoolbox->cm_fmt_desc);
+@@ -514,6 +759,7 @@
+     }
+ 
+     if (videotoolbox->session) {
++        VTDecompressionSessionWaitForAsynchronousFrames(videotoolbox->session);
+         VTDecompressionSessionInvalidate(videotoolbox->session);
+         CFRelease(videotoolbox->session);
+         videotoolbox->session = NULL;
+@@ -526,23 +772,27 @@
+     if (!vtctx)
+         return 0;
+ 
++    // Pending callbacks may still acquire the mutex after cancellation.
++    videotoolbox_stop(avctx);
+     av_freep(&vtctx->bitstream);
++    if (vtctx->async_ready) {
++        pthread_mutex_destroy(&vtctx->async_lock);
++        pthread_cond_destroy(&vtctx->async_cond);
++        vtctx->async_ready = 0;
++    }
+     if (vtctx->frame)
+         CVPixelBufferRelease(vtctx->frame);
+ 
+-    if (vtctx->vt_ctx)
+-        videotoolbox_stop(avctx);
+-
+     av_buffer_unref(&vtctx->cached_hw_frames_ctx);
+     av_freep(&vtctx->vt_ctx);
+ 
+     return 0;
+ }
+ 
+-static int videotoolbox_buffer_create(AVCodecContext *avctx, AVFrame *frame)
++static int videotoolbox_buffer_attach(AVCodecContext *avctx, AVFrame *frame,
++                                      CVPixelBufferRef pixbuf)
+ {
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+-    CVPixelBufferRef pixbuf = (CVPixelBufferRef)vtctx->frame;
+     OSType pixel_format = CVPixelBufferGetPixelFormatType(pixbuf);
+     enum AVPixelFormat sw_format = av_map_videotoolbox_format_to_pixfmt(pixel_format);
+     int width = CVPixelBufferGetWidth(pixbuf);
+@@ -559,10 +809,14 @@
+ 
+     ref = (VTHWFrame *)frame->buf[0]->data;
+ 
+-    if (ref->pixbuf)
++    if (ref->pixbuf) {
++        yy_avframe_remove(ref->bytes);
+         CVPixelBufferRelease(ref->pixbuf);
+-    ref->pixbuf = vtctx->frame;
+-    vtctx->frame = NULL;
++    }
++    ref->pixbuf = pixbuf;
++    ref->bytes = CVPixelBufferGetDataSize(pixbuf);
++    yy_avframe_add(ref->bytes);
++    yy_attach_hdr(pixbuf, frame);
+ 
+     // Old API code path.
+     if (!vtctx->cached_hw_frames_ctx)
+@@ -672,7 +926,8 @@
+ 
+ static CMSampleBufferRef videotoolbox_sample_buffer_create(CMFormatDescriptionRef fmt_desc,
+                                                            void *buffer,
+-                                                           int size)
++                                                           int size,
++                                                           bool asynchronous)
+ {
+     OSStatus status;
+     CMBlockBufferRef  block_buf;
+@@ -682,14 +937,18 @@
+     sample_buf = NULL;
+ 
+     status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,// structureAllocator
+-                                                buffer,             // memoryBlock
+-                                                size,               // blockLength
+-                                                kCFAllocatorNull,   // blockAllocator
++                                                asynchronous ? NULL : buffer,
++                                                size,
++                                                asynchronous ? kCFAllocatorDefault : kCFAllocatorNull,
+                                                 NULL,               // customBlockSource
+                                                 0,                  // offsetToData
+                                                 size,               // dataLength
+-                                                0,                  // flags
++                                                asynchronous ? kCMBlockBufferAssureMemoryNowFlag : 0,
+                                                 &block_buf);
++
++    // The next packet can reuse vtctx->bitstream before the async callback.
++    if (!status && asynchronous)
++        status = CMBlockBufferReplaceDataBytes(buffer, block_buf, 0, size);
+ 
+     if (!status) {
+         status = CMSampleBufferCreate(kCFAllocatorDefault,  // allocator
+@@ -721,6 +980,37 @@
+                                           CMTime duration)
+ {
+     VTContext *vtctx = opaque;
++    VTPendingFrame *pending = sourceFrameRefCon;
++
++    if (pending) {
++        CVPixelBufferRef buffer = image_buffer ? CVPixelBufferRetain(image_buffer) : NULL;
++        if (getenv("YY_VT_OUT_4K") && buffer) {
++            static _Atomic int logged;
++            if (atomic_fetch_add(&logged, 1) == 0) {
++                av_log(vtctx->logctx, AV_LOG_WARNING, "YY VT 实际输出 %zux%zu\n",
++                       CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
++            }
++        }
++        pthread_mutex_lock(&vtctx->async_lock);
++        if (pending->cancelled) {
++            pthread_mutex_unlock(&vtctx->async_lock);
++            if (buffer)
++                CVPixelBufferRelease(buffer);
++            yy_pending_remove();
++            av_free(pending);
++            return;
++        }
++        pending->buffer = buffer;
++        pending->done = 1;
++        if (buffer) {
++            pending->buffer_bytes = CVPixelBufferGetDataSize(buffer);
++            yy_pb_add(pending->buffer_bytes);
++        }
++        vtctx->stat_completions++;
++        pthread_cond_broadcast(&vtctx->async_cond);
++        pthread_mutex_unlock(&vtctx->async_lock);
++        return;
++    }
+ 
+     if (vtctx->frame) {
+         CVPixelBufferRelease(vtctx->frame);
+@@ -741,27 +1031,91 @@
+     vtctx->frame = CVPixelBufferRetain(image_buffer);
+ }
+ 
+-static OSStatus videotoolbox_session_decode_frame(AVCodecContext *avctx)
++static OSStatus videotoolbox_session_decode_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     OSStatus status;
+     CMSampleBufferRef sample_buf;
+     AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    VTPendingFrame *pending = NULL;
++    bool asynchronous = vt_async_enabled(avctx);
+ 
+     sample_buf = videotoolbox_sample_buffer_create(videotoolbox->cm_fmt_desc,
+                                                    vtctx->bitstream,
+-                                                   vtctx->bitstream_size);
++                                                   vtctx->bitstream_size, asynchronous);
+ 
+     if (!sample_buf)
+         return -1;
+ 
+-    status = VTDecompressionSessionDecodeFrame(videotoolbox->session,
+-                                               sample_buf,
+-                                               0,       // decodeFlags
+-                                               NULL,    // sourceFrameRefCon
+-                                               0);      // infoFlagsOut
+-    if (status == noErr)
++    if (asynchronous) {
++        if (frame->pts != AV_NOPTS_VALUE &&
++            vtctx->last_submit_pts != AV_NOPTS_VALUE) {
++            int64_t delta = frame->pts - vtctx->last_submit_pts;
++            if (delta < -1000000 || delta > 2000000) {
++                av_log(avctx, AV_LOG_WARNING,
++                       "YY VT seek pts_jump=%lld pending_cleared\n", (long long)delta);
++                videotoolbox_cancel_pending(vtctx);
++            }
++        }
++        if (frame->pts != AV_NOPTS_VALUE)
++            vtctx->last_submit_pts = frame->pts;
++        {
++            int depth = 0;
++            pthread_mutex_lock(&vtctx->async_lock);
++            for (VTPendingFrame *q = vtctx->pending; q; q = q->next)
++                depth++;
++            pthread_mutex_unlock(&vtctx->async_lock);
++            if (depth > 6) {
++                av_log(avctx, AV_LOG_WARNING,
++                       "YY VT pending=%d 超过 6，释放旧帧\n", depth);
++                videotoolbox_trim_pending(vtctx, 4);
++            }
++        }
++        pending = av_mallocz(sizeof(*pending));
++        if (!pending) {
++            CFRelease(sample_buf);
++            return AVERROR(ENOMEM);
++        }
++        pending->frame = frame;
++        pending->pts = frame->pts;
++        pending->duration = frame->duration;
++        pending->generation = vtctx->async_generation;
++        pthread_mutex_lock(&vtctx->async_lock);
++        pending->next = vtctx->pending;
++        vtctx->pending = pending;
++        yy_pending_add();
++        pthread_mutex_unlock(&vtctx->async_lock);
++    }
++
++    {
++        int64_t submit_start = av_gettime_relative();
++        status = VTDecompressionSessionDecodeFrame(videotoolbox->session,
++                                                   sample_buf,
++                                                   asynchronous ? kVTDecodeFrame_EnableAsynchronousDecompression : 0,
++                                                   pending, // sourceFrameRefCon
++                                                   0);      // infoFlagsOut
++        if (pending) {
++            int64_t elapsed = av_gettime_relative() - submit_start;
++            pthread_mutex_lock(&vtctx->async_lock);
++            vtctx->stat_submit_ns += elapsed;
++            vtctx->stat_submits++;
++            pthread_mutex_unlock(&vtctx->async_lock);
++        }
++    }
++    if (status != noErr && pending) {
++        pthread_mutex_lock(&vtctx->async_lock);
++        VTPendingFrame **pp = &vtctx->pending;
++        while (*pp && *pp != pending)
++            pp = &(*pp)->next;
++        if (*pp)
++            *pp = pending->next;
++        pthread_mutex_unlock(&vtctx->async_lock);
++        yy_pending_remove();
++        av_free(pending);
++        pending = NULL;
++    } else if (status == noErr && !pending) {
+         status = VTDecompressionSessionWaitForAsynchronousFrames(videotoolbox->session);
++    }
+ 
+     CFRelease(sample_buf);
+ 
+@@ -989,9 +1343,17 @@
+         return -1;
+     }
+ 
+-    buf_attr = videotoolbox_buffer_attributes_create(avctx->width,
+-                                                     avctx->height,
+-                                                     videotoolbox->cv_pix_fmt_type);
++    {
++        int out_w = avctx->width, out_h = avctx->height;
++        if (getenv("YY_VT_OUT_4K") && out_w > 3840 && out_h > 2160) {
++            out_w = 3840; out_h = 2160;
++            av_log(avctx, AV_LOG_WARNING,
++                   "YY VT 请求输出 %dx%d（码流 %dx%d），实验开关\n",
++                   out_w, out_h, avctx->width, avctx->height);
++        }
++        buf_attr = videotoolbox_buffer_attributes_create(out_w, out_h,
++                                                         videotoolbox->cv_pix_fmt_type);
++    }
+ 
+     decoder_cb.decompressionOutputCallback = videotoolbox_decoder_callback;
+     decoder_cb.decompressionOutputRefCon   = avctx->internal->hwaccel_priv_data;
+@@ -1025,6 +1387,7 @@
+         av_log(avctx, AV_LOG_VERBOSE, "VideoToolbox reported invalid data.\n");
+         return AVERROR_INVALIDDATA;
+     case 0:
++        // ReducedResolutionDecode is not supported on iOS; do not probe it.
+         return 0;
+     default:
+         av_log(avctx, AV_LOG_VERBOSE, "Unknown VideoToolbox session creation error %d\n", (int)status);
+@@ -1063,7 +1426,7 @@
+     if (!videotoolbox->session || !vtctx->bitstream || !vtctx->bitstream_size)
+         return AVERROR_INVALIDDATA;
+ 
+-    status = videotoolbox_session_decode_frame(avctx);
++    status = videotoolbox_session_decode_frame(avctx, frame);
+     if (status != noErr) {
+         if (status == kVTVideoDecoderMalfunctionErr || status == kVTInvalidSessionErr)
+             vtctx->reconfig_needed = true;
+@@ -1071,10 +1434,114 @@
+         return AVERROR_UNKNOWN;
+     }
+ 
++    if (vt_async_enabled(avctx)) {
++        videotoolbox_report_stats(avctx, vtctx);
++        return 0;
++    }
++
+     if (!vtctx->frame)
+         return AVERROR_UNKNOWN;
+ 
+-    return videotoolbox_buffer_create(avctx, frame);
++    {
++        CVPixelBufferRef pixbuf = vtctx->frame;
++        vtctx->frame = NULL;
++        return videotoolbox_buffer_attach(avctx, frame, pixbuf);
++    }
++}
++
++static void videotoolbox_discard_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    VTPendingFrame *pending;
++
++    if (!vt_async_enabled(avctx))
++        return;
++
++    pthread_mutex_lock(&vtctx->async_lock);
++    VTPendingFrame **pp = &vtctx->pending;
++    while (*pp && (*pp)->frame != frame)
++        pp = &(*pp)->next;
++    pending = *pp;
++    if (!pending) {
++        pthread_mutex_unlock(&vtctx->async_lock);
++        atomic_fetch_add(&yy_discard_miss, 1);
++        return;
++    }
++    *pp = pending->next;
++    if (!pending->done) {
++        pending->cancelled = 1;
++        pthread_mutex_unlock(&vtctx->async_lock);
++        return;
++    }
++    if (pending->buffer)
++        CVPixelBufferRelease(pending->buffer);
++    yy_pending_remove();
++    yy_pb_remove(pending->buffer_bytes);
++    pthread_mutex_unlock(&vtctx->async_lock);
++    av_free(pending);
++}
++
++static int videotoolbox_retrieve_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    VTPendingFrame *pending;
++    CVPixelBufferRef buffer = NULL;
++    int ret;
++
++    if (!vt_async_enabled(avctx))
++        return 0;
++
++    pthread_mutex_lock(&vtctx->async_lock);
++    VTPendingFrame **pp = &vtctx->pending;
++    while (*pp && (*pp)->frame != frame)
++        pp = &(*pp)->next;
++    pending = *pp;
++    if (!pending) {
++        pthread_mutex_unlock(&vtctx->async_lock);
++        return 0;
++    }
++    int64_t wait_start = av_gettime_relative();
++    if (!pending->done) {
++        struct timespec ts;
++        clock_gettime(CLOCK_REALTIME, &ts);
++        ts.tv_sec += 5;
++        while (!pending->done && !pending->cancelled) {
++            if (pthread_cond_timedwait(&vtctx->async_cond, &vtctx->async_lock, &ts) == ETIMEDOUT)
++                break;
++        }
++    }
++    {
++        int64_t elapsed = av_gettime_relative() - wait_start;
++        vtctx->stat_wait_ns += elapsed;
++        vtctx->stat_waits++;
++        if (elapsed > vtctx->stat_wait_max_ns)
++            vtctx->stat_wait_max_ns = elapsed;
++    }
++    if (!pending->done) {
++        *pp = pending->next;
++        pending->cancelled = 1;
++        pthread_mutex_unlock(&vtctx->async_lock);
++        return AVERROR_EXTERNAL;
++    }
++    *pp = pending->next;
++    buffer = pending->buffer;
++    pending->buffer = NULL;
++    yy_pending_remove();
++    yy_pb_remove(pending->buffer_bytes);
++    pthread_mutex_unlock(&vtctx->async_lock);
++    if (!buffer) {
++        // VideoToolbox can legitimately return an empty frame for a packet
++        // without a decodable picture (e.g. SEI-only / reference-missing).
++        // Do not fail the whole hwaccel chain; let HEVC output drop this DPB
++        // entry and keep decoding subsequent frames in hardware.
++        av_free(pending);
++        videotoolbox_report_stats(avctx, vtctx);
++        return AVERROR(EAGAIN);
++    }
++    ret = videotoolbox_buffer_attach(avctx, frame, buffer);
++    av_free(pending);
++    videotoolbox_report_stats(avctx, vtctx);
++    return ret;
+ }
+ 
+ static int videotoolbox_h264_end_frame(AVCodecContext *avctx)
+@@ -1257,6 +1724,12 @@
+     bool full_range;
+ 
+     vtctx->logctx = avctx;
++    if (!vtctx->async_ready) {
++        pthread_mutex_init(&vtctx->async_lock, NULL);
++        pthread_cond_init(&vtctx->async_cond, NULL);
++        vtctx->async_ready = 1;
++    vtctx->last_submit_pts = AV_NOPTS_VALUE;
++    }
+ 
+     if (!avctx->hw_frames_ctx && !avctx->hw_device_ctx &&
+             avctx->hwaccel_context)
+@@ -1368,6 +1841,9 @@
+     .decode_slice   = videotoolbox_hevc_decode_slice,
+     .decode_params  = videotoolbox_hevc_decode_params,
+     .end_frame      = videotoolbox_hevc_end_frame,
++    .retrieve_frame = videotoolbox_retrieve_frame,
++    .discard_frame  = videotoolbox_discard_frame,
++    .flush          = videotoolbox_flush_frame,
+     .frame_params   = ff_videotoolbox_frame_params,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
+--- a/libavcodec/vt_internal.h
++++ b/libavcodec/vt_internal.h
+@@ -21,6 +21,19 @@
+ 
+ #include "avcodec.h"
+ #include "videotoolbox.h"
++#include <pthread.h>
++
++typedef struct VTPendingFrame {
++    AVFrame                    *frame;
++    int64_t                     pts;
++    int64_t                     duration;
++    CVPixelBufferRef            buffer;
++    size_t                      buffer_bytes;
++    int                         done;
++    int                         cancelled;
++    uint64_t                    generation;
++    struct VTPendingFrame      *next;
++} VTPendingFrame;
+ 
+ typedef struct VTContext {
+     // The current bitstream buffer.
+@@ -47,6 +60,21 @@
+     bool                        reconfig_needed;
+ 
+     void *logctx;
++
++    // Async decode state (HEVC only)
++    pthread_mutex_t             async_lock;
++    pthread_cond_t              async_cond;
++    VTPendingFrame             *pending;
++    uint64_t                    async_generation;
++    int                         async_ready;
++    int64_t                     last_submit_pts;
++    int64_t                     stat_submit_ns;
++    int64_t                     stat_wait_ns;
++    int64_t                     stat_wait_max_ns;
++    int                         stat_submits;
++    int                         stat_waits;
++    int                         stat_completions;
++    int64_t                     stat_last_report;
+ } VTContext;
+ 
+ int ff_videotoolbox_alloc_frame(AVCodecContext *avctx, AVFrame *frame);

@@ -1,0 +1,92 @@
+[
+  {
+    "framework": "Libass",
+    "sourceCommit": "e64390522d9501a2c7e6a51c31a5b2a1f3a35cd1",
+    "upstreamArchiveSha256": "f854fd3da12111c34ddc6129fcbaec2f3dfc03b3d0f26227412b2c251ae15824",
+    "iosSlices": {
+      "ios-arm64/libass.a": "0639ba7f9bceb4a2c464f94d0de640a397d3864eba4ad076cb748f70139cf556",
+      "ios-arm64_x86_64-simulator/libass.a": "3a0fb5796372e7cf5849fada7580aeedfe27d7637e25a27bad753dbab25cea52"
+    }
+  },
+  {
+    "framework": "Libbluray",
+    "sourceCommit": "bb5bc108ec695889855f06df338958004ff289ef",
+    "upstreamArchiveSha256": "f6e1055e4907cc5fac718302a9a39038c8dc0137ab9f8787b43cd87736909601",
+    "iosSlices": {
+      "ios-arm64/libbluray.a": "58b1a59607a50fd4ff15107d76a7e768f1f3021f0e79c2374142d00171d4074b",
+      "ios-arm64_x86_64-simulator/libbluray.a": "9f7b3e96d80401755c191e7437d0598b54ae6334aef454d1ec1e951ba2c5183f"
+    }
+  },
+  {
+    "framework": "Libcrypto",
+    "sourceCommit": "497a7810bcee48781aa12d4db870f6a565bd0592",
+    "upstreamArchiveSha256": "af4795290f4d1c83546d7a6c4ddfa74d7cc0352f16096ca7ba1b49f3eac8bf10",
+    "iosSlices": {
+      "ios-arm64_arm64e/Libcrypto.framework/Libcrypto": "b4dd3d97589bce13a1ee6be5430686881c2927f828c84d101812df39714cbf4e",
+      "ios-arm64_x86_64-simulator/Libcrypto.framework/Libcrypto": "af8540c8b2490c3d3b4be1bfd162a5508cf5e66dfe25647a9893508992d5a3a3"
+    }
+  },
+  {
+    "framework": "Libdav1d",
+    "sourceCommit": "3c41fa88ce0fee1fcd1cdfdf53ad8db9bcf3ad29",
+    "upstreamArchiveSha256": "91a447147c25477ec6f84d26f0e35245bcb6a9aa47e348f988d4f66fe8d8e6ad",
+    "iosSlices": {
+      "ios-arm64_arm64e/libdav1d.a": "ae68b55c7619e837a247ee81f6b98928ef3dc86b4ff1a2b902bbbd694f0fb09b",
+      "ios-arm64_x86_64-simulator/libdav1d.a": "bb292111e0152c7c230edb1ca1aa4a27d60b6195ce9683bbdbc475494c1507a3"
+    }
+  },
+  {
+    "framework": "Libfreetype",
+    "sourceCommit": "55d0287cfc31115760cb13caa346b407ef0c0ceb",
+    "upstreamArchiveSha256": "e1f32bbd569fc29b7bc15bb1e2a13698444f4233450d6e33d3a897829ab3cfe1",
+    "iosSlices": {
+      "ios-arm64/libfreetype.a": "67004d3bbb5d079f9063fd12dcba63f8364ad3d2a6ac77b0cbb7a39a0ed65aae",
+      "ios-arm64_x86_64-simulator/libfreetype.a": "fc3a95cc0d15b40763bd03e92ace8344f90db6b42b07c67cae7aa9dc5bcdd329"
+    }
+  },
+  {
+    "framework": "Libfribidi",
+    "sourceCommit": "b54871c339dabb7434718da3fed2fa63320997e5",
+    "upstreamArchiveSha256": "393c928cac7c895c3da328eb58cd2030d7ec47936be38972c4359260dcaebb3c",
+    "iosSlices": {
+      "ios-arm64/libfribidi.a": "bebc86bf7e03288409131d43d162b7aff995e8b8dbdaecf5b99b8dd21fea3126",
+      "ios-arm64_x86_64-simulator/libfribidi.a": "3bdbe0c02780305abc23843542cfbbc35f1802213c8766960c10c75d28fd4823"
+    }
+  },
+  {
+    "framework": "Libharfbuzz",
+    "sourceCommit": "f6f35f73bc865eeb68b74c257f49d66b6a0e76b0",
+    "upstreamArchiveSha256": "9e85337f12224632f8d519bace2565b03958f5fbcdd73da691b9ff41d94d57bd",
+    "iosSlices": {
+      "ios-arm64/libharfbuzz.a": "97649374189490d3de21b18dea3979875f536fd937a95ec0087ddb62fd9bbb29",
+      "ios-arm64_x86_64-simulator/libharfbuzz.a": "4c3ceef309d26a76c66b4004222d5f8bacf52b312e56e19c1b2891b83642ce48"
+    }
+  },
+  {
+    "framework": "Libpng",
+    "sourceCommit": "e755fb79ba945fea8a318dc343e73d22a39e2f4e",
+    "upstreamArchiveSha256": "218220d82b3028041a0f11c033bbd32dbdf742f10c3d4b77a76f31f479eefd97",
+    "iosSlices": {
+      "ios-arm64/libpng.a": "43d23d0e0cca851d0b2f130e1a1ffb1079ba26f2b55eab1ba5b8e5c0e5dc3116",
+      "ios-arm64_x86_64-simulator/libpng.a": "aa397df75959df8d82f747fce5e07dc3afdac8dac5113b53abd91ede7f7b5aee"
+    }
+  },
+  {
+    "framework": "Libssl",
+    "sourceCommit": "497a7810bcee48781aa12d4db870f6a565bd0592",
+    "upstreamArchiveSha256": "0815b270f6740e8c4b4e4ba0093ebbe05b7f8c9dee8b5655af83fb70a8af2272",
+    "iosSlices": {
+      "ios-arm64_arm64e/Libssl.framework/Libssl": "e41ae23605b15e3744aa6d2fc55808c74fc54330ac4deb1335e68004dd1dadfe",
+      "ios-arm64_x86_64-simulator/Libssl.framework/Libssl": "cbf7dc53aac9f26ab6543189e054a59200ade584f1d7b832aab43a8256267f9e"
+    }
+  },
+  {
+    "framework": "Libuchardet",
+    "sourceCommit": "ab1d2f1120297af6537f2a0d09dca589d4c3ea3b",
+    "upstreamArchiveSha256": "8da536a83136d2e5a859e72755a74a44b84db4cca7714153c305d2c5853e3633",
+    "iosSlices": {
+      "ios-arm64/libuchardet.a": "a0e6477956d9eb1f981559c23d09501117162172d125dc743e5970e924a0b1f2",
+      "ios-arm64_x86_64-simulator/libuchardet.a": "0b12f53fd8e2721b17a84c1a20715413516ab5e0612d05a376e86cc944256345"
+    }
+  }
+]
