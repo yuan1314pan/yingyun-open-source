@@ -1,6 +1,6 @@
 # 影云第三方源码与许可证 / YingYun OSS materials
 
-适用版本 / App build: **0.1.0 (2026112702)**
+适用版本 / App build: **0.1.0 (2026113001)**
 
 此仓库提供影云发行版所用第三方库的源码、修改、构建脚本和许可证。影云 App 的业务代码单独保留，库代码按各自目录或源码归档内声明的许可证提供。
 
@@ -11,13 +11,13 @@
 | libplacebo 7.387.0 | 源码、构建时用的 Vulkan-Headers 归档和无图形后端的构建脚本在 `内核`。 |
 | 其他链接库 | `sources` 保存与 MPVBuild 固定提交对应的源归档，含 libbluray 随构建加入的 libudfread。上游构建脚本及补丁在 `upstream-build.tar.gz`。原发布资产的校验和与 iOS 切片比对结果见 `dependency-provenance.json`。 |
 
-许可证和版权信息见 [licenses](licenses)。下载源码后可用 `shasum -a 256 -c SHA256SUMS` 检查材料。
+许可证和版权信息见 [licenses](licenses)。本构建的 iOS 静态库哈希见 [链接库SHA256.json](链接库SHA256.json)。下载源码后可用 `shasum -a 256 -c SHA256SUMS` 检查材料。
 
 ### 重建
 
 1. 安装支持 iOS 的 Xcode、Python 3、Meson、Ninja 和 pkg-config。
 2. 获取 [上游 v0.0.1-beta 发布资产](https://github.com/karelrooted/libmpv/releases/tag/v0.0.1-beta) 中元数据列出的 XCFramework，按 `Packages/MPVKit/Dependencies/<库>/<库>.xcframework` 解包。
-3. 运行 `bash 内核/工具/构建FFmpeg发行库.sh`，生成七个 FFmpeg XCFramework。将产物按同样布局放进构建依赖目录。
+3. 在空的工作目录运行 `WORK=/tmp/yingyun-ffmpeg bash 内核/工具/构建FFmpeg发行库.sh`，从上游归档应用异步 VideoToolbox 补丁并生成七个 FFmpeg XCFramework。将产物按同样布局放进构建依赖目录。
 4. 解压 libplacebo 与 Vulkan-Headers 源码归档，安装 Jinja2，设置 `LIBPLACEBO_SRC` 和 `VULKAN_HEADERS`，运行 `bash 内核/工具/构建libplacebo.sh`。将产物放进构建依赖目录。
 5. 运行 `python3 内核/工具/构建原生内核.py --work /tmp/yingyun-mpv --artifacts "$PWD/Packages/MPVKit/Dependencies"`。
 

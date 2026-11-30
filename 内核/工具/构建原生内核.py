@@ -110,6 +110,9 @@ def build(args):
         run(['meson', 'compile', '-C', directory, '-j', str(args.jobs)], env=env)
         binary = directory/'libmpv.a'
         if not binary.exists(): raise SystemExit('Static libmpv.a was not produced')
+        status = (directory/'config.h').read_text()
+        if '#define HAVE_GPL 0' not in status.splitlines():
+            raise SystemExit('Expected HAVE_GPL=0 in the mpv build configuration')
         # A strong native ABI definition is mandatory; stock archives cannot pass.
         symbols = capture(['xcrun', 'nm', '-gU', binary])
         for name in ['_mpv_yy_native_abi', '_mpv_yy_native_create', '_mpv_yy_native_close']:

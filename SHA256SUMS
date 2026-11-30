@@ -1,6 +1,7 @@
 aba804824e726c663de8b92da837d70589e9e521d8771b8db7d14ddaaeb3c489  ./Packages/MPVKit/Sources/NativeVideoBridge/include/yingyun_native_video.h
-3a88285f8714f1c5ae188c6a3320af27aa2bd7058f5be0a77fdc497fea525a36  ./README.md
+90446972e12878350b9cbc6b85b1e1451abb9eb40113c1ad2680aadff1464ac9  ./README.md
 239b95915595a2abd14945743d6cbd5f1b67ef2a58d1b0fbd25bee9893d01c53  ./dependency-provenance.json
+6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2  ./licenses/NotoSansSC-OFL.txt
 b327887de263238deaa80c34cdd2ff3e0ba1d35db585ce14a37ce3e74ee389e9  ./licenses/dav1d-COPYING
 c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  ./licenses/dlg-LICENSE
 8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643  ./licenses/ffmpeg-COPYING.GPLv2
@@ -51,4 +52,5 @@ a38910ca0c304812f62a8d94155e85dc19505838b5aaec9faa2e4d221655f16c  ./内核/Upstr
 3fe1397f0b693a1f2ac324547fca802b46215da688aa0806bf49d678649ccea1  ./内核/工具/准备原生内核.py
 b6be4f7af099075291c8aadd3b0c8ab4ebef26adbaae4f422f90fb1a324e1b0b  ./内核/工具/构建FFmpeg发行库.sh
 3dab0043f7915777b9622cb61e1b0637db10af6c125f62c391dd92776e8d14a7  ./内核/工具/构建libplacebo.sh
-6c40d09643cc4daf386e13e1e5d7a22c92b409124f2aa741fb7d30f42be030d5  ./内核/工具/构建原生内核.py
+53dd202fbb9d6d9aacec27ef0a3143d4d0564a638e5753e1a51a591e54dc3750  ./内核/工具/构建原生内核.py
+d63d3066a6d79b5f88f5a30f7385d750438ccb5d6270797e43c2766b7377f53f  ./链接库SHA256.json
